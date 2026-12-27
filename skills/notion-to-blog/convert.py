@@ -16,10 +16,11 @@ import os
 import re
 import sys
 import json
-import hashlib
 import subprocess
 import shutil
+import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 # ─── 配置 ──────────────────────────────────────────────────────────
 TOKEN = os.environ.get("NOTION_API_TOKEN")
@@ -80,7 +81,12 @@ def notion_get_text(path: str) -> str:
         capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         die(f"Markdown API 请求失败: {url}\n{r.stderr}")
-    return json.loads(r.stdout)["markdown"]
+    result = json.loads(r.stdout)
+    if result.get("truncated"):
+        die("Notion 返回的 Markdown 已截断，停止转换")
+    if result.get("unknown_block_ids"):
+        die("Notion 存在无法转换的正文块，停止转换")
+    return result["markdown"]
 
 def extract_page_id(input_str: str) -> str:
     """从 URL 或 UUID 中提取标准 UUID 格式的页面 ID"""
@@ -94,14 +100,167 @@ def extract_page_id(input_str: str) -> str:
         return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
     die(f"无法从输入提取页面 ID: {input_str}")
 
+def image_type(path: Path) -> str:
+    with path.open("rb") as image:
+        header = image.read(12)
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if header[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "webp"
+    return ""
+
+
 def download_file(url: str, dest: Path):
-    """下载文件，返回 (success, size)"""
+    """下载图片并按真实格式命名，返回 (success, size, filename)。"""
     r = subprocess.run(
-        ["curl", "-sfL", "-o", str(dest), "-w", "%{size_download}", url],
+        ["curl", "-sfL", "--proto", "=http,https", "--proto-redir", "=http,https",
+         "-o", str(dest), "-w", "%{size_download}", url],
         capture_output=True, text=True, timeout=120)
-    if r.returncode == 0:
-        return True, int(r.stdout) if r.stdout else 0
-    return False, 0
+    if r.returncode != 0:
+        return False, 0, ""
+    try:
+        size = int(r.stdout)
+        if size <= 0 or not dest.is_file() or dest.stat().st_size != size:
+            return False, 0, ""
+        ext = image_type(dest)
+        if not ext:
+            return False, 0, ""
+        final = dest.with_suffix(f".{ext}")
+        dest.rename(final)
+        return True, size, final.name
+    except (ValueError, OSError):
+        return False, 0, ""
+
+def write_post(post_file: Path, content: str):
+    fd, temp_name = tempfile.mkstemp(prefix=f".{post_file.name}.", dir=str(post_file.parent))
+    try:
+        if post_file.exists():
+            mode = post_file.stat().st_mode & 0o777
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            mode = 0o666 & ~mask
+        os.chmod(temp_name, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            fd = -1
+            output.write(content)
+        os.replace(temp_name, post_file)
+    finally:
+        if fd != -1:
+            os.close(fd)
+        if os.path.exists(temp_name):
+            os.unlink(temp_name)
+
+
+def valid_image_url(url: str) -> bool:
+    try:
+        parts = urlparse(url)
+        return (parts.scheme in ("http", "https") and bool(parts.hostname)
+                and not parts.username and not parts.password
+                and not any(char.isspace() for char in url))
+    except ValueError:
+        return False
+
+
+def closing_delimiter(text: str, start: int, opening: str, closing: str):
+    depth = 1
+    index = start + 1
+    while index < len(text):
+        if text[index] == "\\":
+            index += 2
+            continue
+        if text[index] == opening:
+            depth += 1
+        elif text[index] == closing:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def hide_inline_code(line: str) -> str:
+    masked = list(line)
+    index = 0
+    while index < len(line):
+        if line[index] == "\\":
+            index += 2
+            continue
+        if line[index] != "`":
+            index += 1
+            continue
+        end = index
+        while end < len(line) and line[end] == "`":
+            end += 1
+        pattern = r'(?<!`)`{' + str(end - index) + r'}(?!`)'
+        match = re.search(pattern, line[end:])
+        if match:
+            close = end + match.end()
+            masked[index:close] = " " * (close - index)
+            index = close
+        else:
+            index = end
+    return ''.join(masked)
+
+
+def hide_fenced_code(text: str) -> str:
+    lines = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        match = re.match(r'^[ \t]{0,3}(?:>[ \t]?)*[ \t]{0,3}(`{3,}|~{3,})', line)
+        if match:
+            marker = match.group(1)
+            if fence is None:
+                fence = (marker[0], len(marker))
+            elif marker[0] == fence[0] and len(marker) >= fence[1]:
+                fence = None
+            lines.append(" " * len(line))
+        else:
+            lines.append(" " * len(line) if fence else hide_inline_code(line))
+    return ''.join(lines)
+
+
+def image_refs(text: str) -> list:
+    refs = []
+    position = 0
+    visible = hide_fenced_code(text)
+    while True:
+        marker = visible.find("![", position)
+        if marker == -1:
+            return refs
+        escape = marker - 1
+        while escape >= 0 and visible[escape] == "\\":
+            escape -= 1
+        if (marker - escape - 1) % 2:
+            position = marker + 2
+            continue
+        alt_end = closing_delimiter(visible, marker + 1, "[", "]")
+        if alt_end is None or visible[alt_end + 1:alt_end + 2] != "(":
+            die("无法解析正文图片的 Markdown 格式")
+        url_end = closing_delimiter(visible, alt_end + 1, "(", ")")
+        if url_end is None:
+            die("无法解析正文图片的 Markdown 地址")
+        url_start = alt_end + 2
+        url = re.sub(r'\\([()\\])', r'\1', text[url_start:url_end])
+        if not valid_image_url(url):
+            die("正文图片不是可下载的 HTTP 地址")
+        refs.append((url_start, url_end, url))
+        position = url_end + 1
+
+
+def replace_body_images(body: str, urls: list, filenames: list, image_base: str) -> str:
+    refs = image_refs(body)
+    if [ref[2] for ref in refs] != urls or len(refs) != len(filenames):
+        die("正文图片与下载列表不一致")
+    for index in range(len(refs) - 1, -1, -1):
+        start, end, _ = refs[index]
+        body = body[:start] + f"{image_base}/{filenames[index]}" + body[end:]
+    return body
+
 
 def gen_slug(title: str) -> str:
     """从标题生成 slug"""
@@ -125,7 +284,15 @@ info(f"页面 ID: {page_id}")
 
 # ─── 步骤 2: 获取页面属性 ─────────────────────────────────────
 info("获取页面属性...")
-props = notion_get(f"pages/{page_id}")["properties"]
+page = notion_get(f"pages/{page_id}")
+props = page["properties"]
+cover_files = props.get("封面图", {}).get("files", [])
+cover_file = cover_files[0] if cover_files else page.get("cover")
+cover_url = ""
+if cover_file:
+    cover_url = cover_file.get(cover_file.get("type"), {}).get("url", "")
+    if not valid_image_url(cover_url):
+        die("封面图附件不是可下载的 HTTP 地址")
 
 # 判断是 page 还是 database（查找 type==title 的属性，兼容中文键名）
 def _find_title_prop(props) -> tuple:
@@ -182,58 +349,38 @@ ok(f"Markdown 已获取 ({len(markdown)} 字符)")
 info("提取图片 URL...")
 
 lines = markdown.split('\n')
-img_urls = []
-for line in lines:
-    if '![' in line:
-        start = line.rfind('(')
-        end = line.rfind(')')
-        if start != -1 and end != -1 and end > start:
-            img_urls.append(line[start+1:end])
+img_urls = [ref[2] for ref in image_refs(markdown)]
 
-if not img_urls:
+if not img_urls and not cover_url:
     info("未找到任何图片 URL，跳过图片处理")
 
 # ─── 步骤 6: 下载图片 ─────────────────────────────────────────
-if img_urls:
-    info(f"发现 {len(img_urls)} 张图片")
+temp_images = None
+body_filenames = []
+if img_urls or cover_url:
+    info(f"发现 {len(img_urls)} 张正文图片" + ("和 1 张封面" if cover_url else ""))
     info("下载配图...")
-    shutil.rmtree(img_dir, ignore_errors=True)
-    img_dir.mkdir(parents=True)
+    img_dir.parent.mkdir(parents=True, exist_ok=True)
+    temp_images = tempfile.TemporaryDirectory(prefix=".notion-to-blog-", dir=str(img_dir.parent))
+    staging_dir = Path(temp_images.name) / "new"
+    staging_dir.mkdir()
+
+    if cover_url:
+        success, size, cover_name = download_file(cover_url, staging_dir / "cover.tmp")
+        if not success:
+            die("封面图下载失败或格式不受支持")
+        info(f"  封面: {cover_name} ({size} bytes)")
 
     for i, url in enumerate(img_urls):
-        ext = "png"
-        if ".jpg" in url.lower() or ".jpeg" in url.lower():
-            ext = "jpg"
-        elif ".gif" in url.lower():
-            ext = "gif"
-        elif ".webp" in url.lower():
-            ext = "webp"
-
-        filename = f"{i+1:02d}.{ext}"
-        dest = img_dir / filename
-        success, size = download_file(url, dest)
-        if success:
-            info(f"  [{i+1}/{len(img_urls)}] {filename} ({size} bytes)")
-        else:
-            info(f"  ⚠️  [{i+1}/{len(img_urls)}] {filename} 下载失败")
+        success, size, filename = download_file(url, staging_dir / f"{i+1:02d}.tmp")
+        if not success:
+            die(f"正文配图 [{i+1}/{len(img_urls)}] 下载失败或格式不受支持")
+        body_filenames.append(filename)
+        info(f"  [{i+1}/{len(img_urls)}] {filename} ({size} bytes)")
 
     ok(f"配图下载完成 ({len(img_urls)} 张)")
 
-    # ─── 步骤 6b: md5 去重验证 ────────────────────────────────────
-    info("验证图片唯一性...")
-    hashes = {}
-    for f in sorted(img_dir.iterdir()):
-        if f.is_file():
-            h = hashlib.md5(f.read_bytes()).hexdigest()
-            hashes[f.name] = h
-
-    # 检查重复
-    for f1 in hashes:
-        for f2 in hashes:
-            if f1 < f2 and hashes[f1] == hashes[f2]:
-                die(f"md5 重复: {f1} == {f2}！下载顺序可能出错")
-
-    ok("所有图片内容唯一")
+    info("允许相同图片被多次引用")
 
 # ─── 步骤 7: 处理 Notion 特有标记并替换图片路径 ─────────────
 info("处理 Notion 标记并替换图片路径...")
@@ -252,25 +399,13 @@ for line in lines:
     if stripped == "<empty-block/>":
         cleaned.append("")
         continue
-    # 替换图片 URL
-    if "![" in line and img_urls:
-        for idx, url in enumerate(img_urls):
-            if url in line:
-                ext = "png"
-                if ".jpg" in url.lower() or ".jpeg" in url.lower():
-                    ext = "jpg"
-                elif ".gif" in url.lower():
-                    ext = "gif"
-                elif ".webp" in url.lower():
-                    ext = "webp"
-                filename = f"{idx+1:02d}.{ext}"
-                line = re.sub(r'\]\(https?://[^)]+\)',
-                             f']({SITE_URL}/images/posts/{pub_date}-{slug}/{filename})',
-                             line)
-                break
     cleaned.append(line)
 
 body = '\n'.join(cleaned)
+body = replace_body_images(body, img_urls, body_filenames,
+                           f"{SITE_URL}/images/posts/{pub_date}-{slug}")
+if cover_url:
+    body = f"![封面]({SITE_URL}/images/posts/{pub_date}-{slug}/{cover_name})\n\n" + body
 # 确保 blockquote（> 行）后紧跟非空行、且非 > 行时，中间插入空行
 # 防止 kramdown 将后续内容吞入引用块
 body = re.sub(r'^(>.*)\n(?!>|\s*$)', r'\1\n\n', body, flags=re.MULTILINE)
@@ -301,9 +436,26 @@ mindmap2: false
 
 """
 
-post_file.write_text(front_matter + body)
+if temp_images:
+    backup_dir = Path(temp_images.name) / "previous"
+    had_images = img_dir.exists()
+    if had_images:
+        img_dir.rename(backup_dir)
+    try:
+        staging_dir.rename(img_dir)
+        write_post(post_file, front_matter + body)
+    except Exception:
+        if img_dir.exists():
+            img_dir.rename(staging_dir)
+        if had_images:
+            backup_dir.rename(img_dir)
+        raise
+    finally:
+        temp_images.cleanup()
+else:
+    write_post(post_file, front_matter + body)
 ok(f"文章已生成: {post_file}")
-if img_urls:
+if img_urls or cover_url:
     ok(f"配图位置: {img_dir}/")
 
 # ─── 步骤 9: 构建验证 ─────────────────────────────────────────
@@ -321,17 +473,17 @@ else:
     die(f"构建失败:\n{r.stderr}")
 
 # ─── 完成 ─────────────────────────────────────────────────────
-if img_urls:
+if img_urls or cover_url:
     print(f"""
 📋 已自动完成所有步骤。确认无误后推送:
-   git add -A _posts/ images/posts/{pub_date}-{slug}/
+   git add -- _posts/{pub_date}-{slug}.md images/posts/{pub_date}-{slug}/
    git commit -m "feat: 新增博客文章「{title}」"
    git push origin master
 """)
 else:
     print(f"""
 📋 已自动完成所有步骤。确认无误后推送:
-   git add -A _posts/
+   git add -- _posts/{pub_date}-{slug}.md
    git commit -m "feat: 新增博客文章「{title}」"
    git push origin master
 """)
