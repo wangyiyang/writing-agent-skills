@@ -29,26 +29,26 @@ ID:   f13de733-01f7-4039-94c4-4210f6604a28
 convert.py <page-uuid-or-url>
 ```
 
-脚本自动完成全部操作：
+脚本自动完成：
 
-1. 获取页面属性（标题、分类、摘要、发布日期）
-2. 生成 slug 和文件路径
-3. 获取 Markdown 内容
-4. 提取并下载图片（自动处理 alt text 嵌套链接）
-5. 处理 Notion 特有标记（`<callout>`→blockquote、`<empty-block/>`→空行）
-6. 替换图片路径为绝对路径（站点 URL 从 `_config.yml` 读取）
-7. 组装 Front Matter
-8. md5 去重验证图片
-9. 自动 Jekyll 构建验证
-10. 输出 git 推送命令
+1. 获取页面属性（标题、分类、摘要、发布日期和封面），生成 slug 和文件路径。
+2. 获取完整 Markdown；内容截断或含无法转换的正文块时停止。
+3. 优先使用「封面图」属性的第一张附件，否则使用页面封面；按顺序提取正文配图，保留重复引用。
+4. 在临时目录下载图片，校验下载字节数和图片格式；图片不可解析、下载失败或校验不通过时停止，保留已有文章及图片。
+5. 处理 Notion 标记，替换图片路径，组装 Front Matter，再写入文章及图片。
+6. 自动运行 Jekyll 构建，成功后输出推送命令。
 
-### 步骤 3：推送
+### 步骤 3：核验并推送
+
+对照 Notion 的「封面图」属性、页面封面及正文图片，检查封面选择、图片数量、顺序、引用和下载文件；重复图片可能是有意引用，不能当作缺图或错误。确认 Jekyll 构建成功，且没有暂存无关文件后，再按用户授权推送：
 
 ```bash
-git add -A _posts/ images/posts/{date}-{slug}/
+git add -- _posts/{date}-{slug}.md images/posts/{date}-{slug}/
 git commit -m "feat: 新增博客文章「{title}」"
 git push origin master
 ```
+
+无图片时省略图片目录。推送后核实 GitHub Pages 构建状态、线上页面和各张图片；未完成部署时如实报告，不声称文章已上线。
 
 ## 前置条件
 
@@ -66,18 +66,19 @@ export BLOG_ROOT=/path/to/jekyll-blog
 |---|---|
 | 文件名 | `_posts/{发布日期}-{slug}.md` |
 | 日期 | 从 Notion `计划发布日` 取，无则用今天 |
-| 图片 | 存于 `images/posts/{date}-{slug}/01..N.{ext}`，文中引用为绝对路径 `{site.url}/images/posts/...` |
+| 图片 | 封面为 `images/posts/{date}-{slug}/cover.{ext}`，正文配图按引用顺序编号 `01..N.{ext}`；文中使用 `{site.url}/images/posts/...` 绝对路径 |
 | Front Matter | `categories` 从 Notion `系列 / 标签` 提取 |
 | Feature switch | 默认全部 `false`（固定模板） |
 
 ## 已知陷阱（convert.py 已自动处理）
 
-- **图片 URL 提取** — 使用 `rfind('(')/rfind(')')` 而非简单 regex，兼容 alt text 嵌套链接
-- **Callout 标签** — 自动移除 `<callout>`/`</callout>`，保留 `>` 引用
-- **空段落** — `<empty-block/>` 替换为空行而非删除，防 blockquote 扩张
-- **S3 URL 过期** — 每次重新拉取自动获得新签名 URL
-- **图片顺序错乱** — 下载前清空目录，下载后 md5 去重校验
-- **Jekyll 未来日期** — 如需当天可见用今天日期
+- **封面来源** — 「封面图」附件优先；只有该属性无附件时才使用页面封面。
+- **图片引用** — 保留同一行多张图、重复引用和嵌套 alt 链接；代码块和行内代码中的图片语法不是配图。
+- **图片校验** — 根据文件头识别 PNG、JPEG、GIF、WebP 并设置扩展名；响应为空、字节数不一致或格式不受支持时停止。
+- **Callout 标签** — 自动移除 `<callout>`/`</callout>`，保留 `>` 引用。
+- **空段落** — `<empty-block/>` 替换为空行，防止 blockquote 扩张。
+- **S3 URL 过期** — 每次重新拉取以获取新签名 URL。
+- **Jekyll 未来日期** — 如需当天可见用今天日期。
 
 ## FAQ
 
@@ -99,4 +100,4 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 convert.py <uuid>
 ```
 
-脚本自动清空旧图片目录后重新下载。
+脚本先在临时目录完成图片下载与校验；成功后才替换旧图片目录。转换失败时检查错误，避免手动覆盖已有文章。
