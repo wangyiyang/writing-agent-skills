@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> Writing skills have moved to [wangyiyang/skills](https://github.com/wangyiyang/skills). Please use the new repository for updates and issues.
+> Example: `npx skills add wangyiyang/skills --skill rss-fetcher`. Reinstall with the same scope to switch sources. The original instructions below are retained for reference.
+
 # Writing Agent Skills
 
 English | [中文](README.md)
